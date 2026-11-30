@@ -19,6 +19,7 @@ RUN mkdir -p /app/hf_cache /app/yolo_cache && \
     python3 -c "from ultralytics import YOLO; YOLO('yolov8n.pt')" && \
     python3 -c "from transformers import AutoModel; AutoModel.from_pretrained('jinaai/jina-clip-v2', trust_remote_code=True)"
 
+COPY src/ /app/src/
 COPY handler.py /app/handler.py
 
-CMD ["python3", "-u", "/app/handler.py"]
+CMD ["python3", "-u", "/app/src/handler.py"]
