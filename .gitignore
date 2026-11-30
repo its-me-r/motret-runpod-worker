@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+.env
+hf_cache/
+yolo_cache/
