@@ -7,6 +7,8 @@ RunPod Serverless Handler untuk MOTRET.IN
 
 import base64
 import io
+import sys
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -22,10 +24,20 @@ from ultralytics import YOLO
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 EMBED_DIM = 1024
 
-print(f"[INIT] Loading YOLOv8n & jinaai/jina-clip-v2 on {DEVICE}...")
-yolo_model = YOLO("yolov8n.pt")
-clip_model = AutoModel.from_pretrained("jinaai/jina-clip-v2", trust_remote_code=True).to(DEVICE)
-clip_model.eval()
+print(f"[INIT] Loading YOLOv8n & jinaai/jina-clip-v2 on {DEVICE}...", flush=True)
+try:
+    yolo_model = YOLO("yolov8n.pt")
+    clip_dtype = torch.float16 if DEVICE == "cuda" else torch.float32
+    clip_model = AutoModel.from_pretrained(
+        "jinaai/jina-clip-v2",
+        trust_remote_code=True,
+        torch_dtype=clip_dtype,
+    ).to(DEVICE)
+    clip_model.eval()
+except Exception:
+    traceback.print_exc(file=sys.stderr)
+    sys.stderr.flush()
+    sys.exit(1)
 
 # Daftar label tipe motor populer Indonesia (display_label, prompt_text)
 MOTOR_PROTOTYPES: List[Tuple[str, str]] = [
@@ -90,14 +102,20 @@ def l2_normalize(vec: np.ndarray) -> List[float]:
     return arr.astype(np.float32).tolist()
 
 
-with torch.no_grad():
-    with torch.amp.autocast("cuda", enabled=(DEVICE == "cuda")):
-        _proto_raw = to_numpy(
-            clip_model.encode_text([p[1] for p in MOTOR_PROTOTYPES], truncate_dim=EMBED_DIM)
-        )
-    _proto_norms = np.linalg.norm(_proto_raw, axis=1, keepdims=True)
-    _proto_norms[_proto_norms == 0] = 1.0
-    _proto_emb = _proto_raw / _proto_norms
+try:
+    with torch.no_grad():
+        with torch.amp.autocast("cuda", enabled=(DEVICE == "cuda")):
+            _proto_raw = to_numpy(
+                clip_model.encode_text([p[1] for p in MOTOR_PROTOTYPES], truncate_dim=EMBED_DIM)
+            )
+        _proto_norms = np.linalg.norm(_proto_raw, axis=1, keepdims=True)
+        _proto_norms[_proto_norms == 0] = 1.0
+        _proto_emb = _proto_raw / _proto_norms
+    print("[INIT] Prototypes encoded. Starting RunPod Serverless worker...", flush=True)
+except Exception:
+    traceback.print_exc(file=sys.stderr)
+    sys.stderr.flush()
+    sys.exit(1)
 
 
 def classify_crop_color(rgb_img: np.ndarray, box: Tuple[int, int, int, int]) -> str:

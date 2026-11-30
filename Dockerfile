@@ -14,10 +14,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
-# Tanam bobot YOLOv8n & jinaai/jina-clip-v2 ke image agar cold-start cepat tanpa download ulang
+# Tanam & uji seluruh pipeline YOLOv8n + jinaai/jina-clip-v2 saat build time
 RUN mkdir -p /app/hf_cache /app/yolo_cache && \
-    python3 -c "from ultralytics import YOLO; YOLO('yolov8n.pt')" && \
-    python3 -c "from transformers import AutoModel; AutoModel.from_pretrained('jinaai/jina-clip-v2', trust_remote_code=True)"
+    python3 -c "import numpy as np; from PIL import Image; from ultralytics import YOLO; from transformers import AutoModel; y=YOLO('yolov8n.pt'); y.predict(np.zeros((320,320,3), dtype=np.uint8), verbose=False); m=AutoModel.from_pretrained('jinaai/jina-clip-v2', trust_remote_code=True); m.encode_text(['motor'], truncate_dim=1024); m.encode_image([Image.new('RGB',(320,320))], truncate_dim=1024); print('BUILD_SMOKE_OK')"
 
 COPY handler.py ./handler.py
 COPY src/ ./src/
