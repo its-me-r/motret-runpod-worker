@@ -14,9 +14,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
-# Tanam & uji seluruh pipeline YOLOv8n + jinaai/jina-clip-v2 saat build time
+# Tanam bobot YOLOv8n + jina-clip-v2 + Qwen2.5-VL-3B-Instruct saat build agar cold start cepat
 RUN mkdir -p /app/hf_cache /app/yolo_cache && \
-    python3 -c "import numpy as np; from PIL import Image; from ultralytics import YOLO; from transformers import AutoModel; y=YOLO('yolov8n.pt'); y.predict(np.zeros((320,320,3), dtype=np.uint8), verbose=False); m=AutoModel.from_pretrained('jinaai/jina-clip-v2', trust_remote_code=True); m.encode_text(['motor'], truncate_dim=1024); m.encode_image([Image.new('RGB',(320,320))], truncate_dim=1024); print('BUILD_SMOKE_OK')"
+    python3 -c "import torch, numpy as np; from PIL import Image; from ultralytics import YOLO; from transformers import AutoModel, AutoProcessor, Qwen2_5_VLForConditionalGeneration; y=YOLO('yolov8n.pt'); y.predict(np.zeros((320,320,3), dtype=np.uint8), verbose=False); c=AutoModel.from_pretrained('jinaai/jina-clip-v2', trust_remote_code=True); c.encode_text(['motor'], truncate_dim=1024); c.encode_image([Image.new('RGB',(320,320))], truncate_dim=1024); p=AutoProcessor.from_pretrained('Qwen/Qwen2.5-VL-3B-Instruct', min_pixels=196*28*28, max_pixels=512*512); m=Qwen2_5_VLForConditionalGeneration.from_pretrained('Qwen/Qwen2.5-VL-3B-Instruct', torch_dtype=torch.float16, low_cpu_mem_usage=True); print('BUILD_SMOKE_OK')"
 
 COPY handler.py ./handler.py
 COPY src/ ./src/
