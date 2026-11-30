@@ -8,11 +8,14 @@ RunPod Serverless Handler untuk MOTRET.IN (Optimized for 16GB VRAM)
 import base64
 import io
 import json
+import os
 import re
 import sys
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple
+
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import numpy as np
 import requests
@@ -319,16 +322,44 @@ def extract_vlm_attributes_batch(crops: List[Image.Image]) -> List[Dict[str, str
     return results
 
 
+def encode_clip_images_chunked(images: List[Image.Image], batch_size: int = 4) -> np.ndarray:
+    """Encode gambar ke vektor CLIP dalam micro-batch kecil agar tidak OOM di GPU 16-20GB."""
+    if not images:
+        return np.zeros((0, EMBED_DIM), dtype=np.float32)
+
+    chunks_out: List[np.ndarray] = []
+    for start in range(0, len(images), batch_size):
+        chunk = images[start:start + batch_size]
+        try:
+            with torch.inference_mode():
+                with torch.amp.autocast("cuda", enabled=(DEVICE == "cuda"), dtype=MODEL_DTYPE):
+                    emb_t = clip_model.encode_image(chunk, truncate_dim=EMBED_DIM)
+                    chunks_out.append(to_numpy(emb_t))
+                    del emb_t
+        except Exception as e:
+            print(f"[CLIP WARN] Batch failed ({e}), retrying 1-by-1...", flush=True)
+            if DEVICE == "cuda":
+                torch.cuda.empty_cache()
+            for single in chunk:
+                with torch.inference_mode():
+                    with torch.amp.autocast("cuda", enabled=(DEVICE == "cuda"), dtype=MODEL_DTYPE):
+                        emb_s = clip_model.encode_image([single], truncate_dim=EMBED_DIM)
+                        chunks_out.append(to_numpy(emb_s))
+                        del emb_s
+        if DEVICE == "cuda":
+            torch.cuda.empty_cache()
+
+    return np.concatenate(chunks_out, axis=0)
+
+
 def encode_images_and_attrs(pil_images: List[Image.Image]) -> List[Dict[str, Any]]:
     if not pil_images:
         return []
 
     subject_crops = [detect_and_crop_subject(img) for img in pil_images]
 
-    with torch.inference_mode():
-        with torch.amp.autocast("cuda", enabled=(DEVICE == "cuda"), dtype=MODEL_DTYPE):
-            crop_embs = to_numpy(clip_model.encode_image(subject_crops, truncate_dim=EMBED_DIM))
-            full_embs = to_numpy(clip_model.encode_image(pil_images, truncate_dim=EMBED_DIM))
+    crop_embs = encode_clip_images_chunked(subject_crops, batch_size=4)
+    full_embs = encode_clip_images_chunked(pil_images, batch_size=4)
 
     vlm_tags = extract_vlm_attributes_batch(subject_crops)
     if DEVICE == "cuda":
