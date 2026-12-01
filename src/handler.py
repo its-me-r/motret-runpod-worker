@@ -1,8 +1,8 @@
 """
-RunPod Serverless Handler untuk MOTRET.IN (Optimized for 16GB VRAM)
+RunPod Serverless Handler untuk MOTRET.IN (vLLM + AWQ Mode, Tanpa CLIP)
 - YOLOv8n memotong crop ketat pengendara & motor paling depan (membuang 80% latar sawah/jalan)
-- Qwen2.5-VL-3B-Instruct mengekstrak JSON: tipe_motor, warna_motor, warna_helm_depan, warna_jaket_depan, plat_nomor
-- jinaai/jina-clip-v2 menyandikan vektor hybrid 1024-d fokus pada crop subjek (85% crop + 15% full frame)
+- vLLM + Qwen/Qwen2.5-VL-3B-Instruct-AWQ (4-bit float16, Continuous Batching) mengekstrak JSON atribut:
+  warna_motor, warna_helm_depan, warna_jaket_depan, plat_nomor
 """
 
 import base64
@@ -15,7 +15,10 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple
 
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+# vLLM memory pool/CUDA graph bisa konflik dengan expandable_segments
+os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
+os.environ.setdefault("VLLM_USE_V1", "0")
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 import cv2
 import numpy as np
@@ -25,25 +28,25 @@ import runpod
 import torch
 from PIL import Image, ImageEnhance
 from qwen_vl_utils import process_vision_info
-from transformers import AutoModel, AutoProcessor, Qwen2_5_VLForConditionalGeneration
+from transformers import AutoProcessor
 from ultralytics import YOLO
+from vllm import LLM, SamplingParams
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-EMBED_DIM = 1024
-VLM_MODEL_ID = "Qwen/Qwen2.5-VL-3B-Instruct"
-
-if DEVICE == "cuda" and torch.cuda.get_device_capability()[0] >= 8:
-    MODEL_DTYPE = torch.bfloat16
-else:
-    MODEL_DTYPE = torch.float16 if DEVICE == "cuda" else torch.float32
+VLM_MODEL_ID = os.environ.get("VLM_MODEL_ID", "Qwen/Qwen2.5-VL-3B-Instruct-AWQ")
+MIN_PIXELS = 196 * 28 * 28
+MAX_PIXELS = 448 * 448
+VLM_GPU_UTIL = float(os.environ.get("VLM_GPU_UTIL", "0.80"))
+VLM_MAX_MODEL_LEN = int(os.environ.get("VLM_MAX_MODEL_LEN", "2048"))
+VLM_MAX_NUM_SEQS = int(os.environ.get("VLM_MAX_NUM_SEQS", "48"))
+VLM_ENFORCE_EAGER = os.environ.get("VLM_ENFORCE_EAGER", "0") == "1"
+VLM_PREFIX_CACHE = os.environ.get("VLLM_PREFIX_CACHE", "0") == "1"
 
 VRAM_GB = (
     torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
     if DEVICE == "cuda"
     else 0.0
 )
-VLM_MICRO_BS = 8 if VRAM_GB >= 21.0 else 4
-CLIP_MICRO_BS = 16 if VRAM_GB >= 21.0 else 8
 
 HTTP_SESSION = requests.Session()
 HTTP_ADAPTER = HTTPAdapter(pool_connections=32, pool_maxsize=32)
@@ -51,42 +54,41 @@ HTTP_SESSION.mount("https://", HTTP_ADAPTER)
 HTTP_SESSION.mount("http://", HTTP_ADAPTER)
 
 print(
-    f"[INIT] Loading YOLOv8n + jina-clip-v2 + {VLM_MODEL_ID} on {DEVICE} "
-    f"({MODEL_DTYPE}, {VRAM_GB:.1f}GB VRAM, vlm_bs={VLM_MICRO_BS}, clip_bs={CLIP_MICRO_BS})...",
+    f"[INIT] Loading YOLOv8n + vLLM ({VLM_MODEL_ID}, awq, float16) on {DEVICE} "
+    f"({VRAM_GB:.1f}GB VRAM, util={VLM_GPU_UTIL}, max_len={VLM_MAX_MODEL_LEN}, max_seqs={VLM_MAX_NUM_SEQS}, eager={VLM_ENFORCE_EAGER})...",
     flush=True,
 )
 try:
     yolo_model = YOLO("yolov8n.pt")
-    clip_model = AutoModel.from_pretrained(
-        "jinaai/jina-clip-v2",
-        trust_remote_code=True,
-        torch_dtype=MODEL_DTYPE,
-    ).to(DEVICE)
-    clip_model.eval()
+    # Warmup konteks CUDA YOLO sebelum vLLM menghitung sisa VRAM untuk KV cache
+    yolo_model.predict(np.zeros((320, 320, 3), dtype=np.uint8), verbose=False)
 
     vlm_processor = AutoProcessor.from_pretrained(
         VLM_MODEL_ID,
-        min_pixels=196 * 28 * 28,
-        max_pixels=448 * 448,
+        min_pixels=MIN_PIXELS,
+        max_pixels=MAX_PIXELS,
     )
-    if hasattr(vlm_processor, "tokenizer") and vlm_processor.tokenizer is not None:
-        vlm_processor.tokenizer.padding_side = "left"
 
-    try:
-        vlm_model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-            VLM_MODEL_ID,
-            torch_dtype=MODEL_DTYPE,
-            attn_implementation="sdpa",
-            low_cpu_mem_usage=True,
-        ).to(DEVICE)
-    except Exception:
-        vlm_model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-            VLM_MODEL_ID,
-            torch_dtype=MODEL_DTYPE,
-            low_cpu_mem_usage=True,
-        ).to(DEVICE)
-    vlm_model.eval()
-    print("[INIT] All models loaded successfully.", flush=True)
+    vlm_llm = LLM(
+        model=VLM_MODEL_ID,
+        quantization="awq",
+        dtype="float16",
+        max_model_len=VLM_MAX_MODEL_LEN,
+        max_num_seqs=VLM_MAX_NUM_SEQS,
+        gpu_memory_utilization=VLM_GPU_UTIL,
+        limit_mm_per_prompt={"image": 1},
+        mm_processor_kwargs={
+            "min_pixels": MIN_PIXELS,
+            "max_pixels": MAX_PIXELS,
+        },
+        enable_prefix_caching=VLM_PREFIX_CACHE,
+        enforce_eager=VLM_ENFORCE_EAGER,
+    )
+    VLM_SAMPLING_PARAMS = SamplingParams(
+        temperature=0.0,
+        max_tokens=80,
+    )
+    print("[INIT] All models (YOLOv8n + vLLM AWQ) loaded successfully.", flush=True)
 except Exception:
     traceback.print_exc(file=sys.stderr)
     sys.stderr.flush()
@@ -126,23 +128,23 @@ VLM_PROMPT = (
     "- plat_nomor: huruf dan angka plat depan motor bila terbaca jelas (contoh: Z 3084 JU), kosong jika tidak terlihat/buram."
 )
 
+# Template teks identik untuk seluruh crop 1-gambar sehingga tidak perlu dirender berulang
+_TEMPLATE_MESSAGES = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "image", "image": None},
+            {"type": "text", "text": VLM_PROMPT},
+        ],
+    }
+]
+VLM_CHAT_PROMPT = vlm_processor.apply_chat_template(
+    _TEMPLATE_MESSAGES, tokenize=False, add_generation_prompt=True
+)
 
-def to_numpy(arr: Any) -> np.ndarray:
-    if isinstance(arr, torch.Tensor):
-        return arr.detach().cpu().float().numpy()
-    return np.asarray(arr, dtype=np.float32)
 
-
-def l2_normalize(vec: np.ndarray) -> List[float]:
-    arr = to_numpy(vec).reshape(-1)
-    norm = float(np.linalg.norm(arr))
-    if norm > 0.0:
-        arr = arr / norm
-    return arr.astype(np.float32).tolist()
-
-
-def normalize_colors(raw: Any, max_colors: int = 2) -> str:
-    """Normalisasi 1 atau beberapa warna dominan dari VLM menjadi label kanonik (mis. 'Putih, Merah')."""
+def normalize_colors(raw: Any, max_colors: int = 1) -> str:
+    """Normalisasi warna dominan dari VLM menjadi label kanonik."""
     txt = str(raw or "").strip()
     low = txt.lower()
     if low in INVALID_TEXT_VALUES:
@@ -199,7 +201,6 @@ def _blur_secondary_motors(
     if ch < 16 or cw < 16 or len(motors) <= 1:
         return crop_arr
 
-    # Zona aman subjek depan yang TIDAK boleh diblur
     mx1, my1, mx2, my2 = main_motor["box"]
     protect = np.zeros((ch, cw), dtype=bool)
     px1_m = max(0, int(mx1 - cx1))
@@ -350,14 +351,18 @@ def detect_and_crop_subjects_batch(pil_images: List[Image.Image]) -> List[Image.
     ]
 
 
-def parse_vlm_json(text: str) -> Dict[str, str]:
-    default_attrs = {
+def _default_attrs() -> Dict[str, str]:
+    return {
         "tipe_motor": "",
         "warna_motor": "",
         "warna_helm_depan": "",
         "warna_jaket_depan": "",
         "plat_nomor": "",
     }
+
+
+def parse_vlm_json(text: str) -> Dict[str, str]:
+    default_attrs = _default_attrs()
     match = re.search(r"\{.*\}", text, re.DOTALL)
     if not match:
         return default_attrs
@@ -376,133 +381,75 @@ def parse_vlm_json(text: str) -> Dict[str, str]:
         return default_attrs
 
 
-def _run_vlm_chunk(crops: List[Image.Image]) -> List[Dict[str, str]]:
-    messages_batch = [
-        [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "image", "image": crop},
-                    {"type": "text", "text": VLM_PROMPT},
-                ],
-            }
-        ]
-        for crop in crops
+def _build_vlm_input(crop: Image.Image) -> Dict[str, Any]:
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image",
+                    "image": crop,
+                    "min_pixels": MIN_PIXELS,
+                    "max_pixels": MAX_PIXELS,
+                },
+                {"type": "text", "text": VLM_PROMPT},
+            ],
+        }
     ]
-    texts = [
-        vlm_processor.apply_chat_template(m, tokenize=False, add_generation_prompt=True)
-        for m in messages_batch
-    ]
-    image_inputs, video_inputs = process_vision_info(messages_batch)
-    inputs = vlm_processor(
-        text=texts,
-        images=image_inputs,
-        videos=video_inputs,
-        padding=True,
-        return_tensors="pt",
-    ).to(DEVICE)
-
-    with torch.inference_mode():
-        generated_ids = vlm_model.generate(
-            **inputs,
-            max_new_tokens=80,
-            do_sample=False,
-        )
-
-    trimmed = [
-        out_ids[len(in_ids):]
-        for in_ids, out_ids in zip(inputs.input_ids, generated_ids)
-    ]
-    decoded = vlm_processor.batch_decode(
-        trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False
-    )
-    del inputs, generated_ids
-    return [parse_vlm_json(txt) for txt in decoded]
+    image_inputs, _ = process_vision_info(messages)
+    mm_data: Dict[str, Any] = {}
+    if image_inputs:
+        mm_data["image"] = image_inputs
+    else:
+        mm_data["image"] = [crop]
+    return {
+        "prompt": VLM_CHAT_PROMPT,
+        "multi_modal_data": mm_data,
+    }
 
 
 def extract_vlm_attributes_batch(crops: List[Image.Image]) -> List[Dict[str, str]]:
     if not crops:
         return []
 
-    results: List[Dict[str, str]] = []
-    micro_bs = VLM_MICRO_BS
-    for start in range(0, len(crops), micro_bs):
-        chunk = crops[start:start + micro_bs]
-        try:
-            results.extend(_run_vlm_chunk(chunk))
-        except Exception as e:
-            print(f"[VLM WARN] Batch failed ({e}), retrying 1-by-1...", flush=True)
-            if DEVICE == "cuda":
-                torch.cuda.empty_cache()
-            for single in chunk:
-                try:
-                    results.extend(_run_vlm_chunk([single]))
-                except Exception:
-                    results.append({
-                        "tipe_motor": "",
-                        "warna_motor": "",
-                        "warna_helm_depan": "",
-                        "warna_jaket_depan": "",
-                        "plat_nomor": "",
-                    })
-    return results
+    llm_inputs = [_build_vlm_input(crop) for crop in crops]
+    try:
+        outputs = vlm_llm.generate(
+            llm_inputs,
+            sampling_params=VLM_SAMPLING_PARAMS,
+            use_tqdm=False,
+        )
+        return [
+            parse_vlm_json(out.outputs[0].text if out.outputs else "")
+            for out in outputs
+        ]
+    except Exception as e:
+        print(f"[VLM WARN] Batch vLLM failed ({e}), retrying 1-by-1...", flush=True)
+        results: List[Dict[str, str]] = []
+        for item_inp in llm_inputs:
+            try:
+                single_out = vlm_llm.generate(
+                    [item_inp],
+                    sampling_params=VLM_SAMPLING_PARAMS,
+                    use_tqdm=False,
+                )
+                txt = single_out[0].outputs[0].text if (single_out and single_out[0].outputs) else ""
+                results.append(parse_vlm_json(txt))
+            except Exception as single_err:
+                print(f"[VLM WARN] Single crop failed: {single_err}", flush=True)
+                results.append(_default_attrs())
+        return results
 
 
-def encode_clip_images_chunked(images: List[Image.Image], batch_size: int = CLIP_MICRO_BS) -> np.ndarray:
-    """Encode gambar ke vektor CLIP dengan batch adaptif VRAM."""
-    if not images:
-        return np.zeros((0, EMBED_DIM), dtype=np.float32)
-
-    chunks_out: List[np.ndarray] = []
-    for start in range(0, len(images), batch_size):
-        chunk = images[start:start + batch_size]
-        try:
-            with torch.inference_mode():
-                with torch.amp.autocast("cuda", enabled=(DEVICE == "cuda"), dtype=MODEL_DTYPE):
-                    emb_t = clip_model.encode_image(chunk, truncate_dim=EMBED_DIM)
-                    chunks_out.append(to_numpy(emb_t))
-                    del emb_t
-        except Exception as e:
-            print(f"[CLIP WARN] Batch failed ({e}), retrying 1-by-1...", flush=True)
-            if DEVICE == "cuda":
-                torch.cuda.empty_cache()
-            for single in chunk:
-                with torch.inference_mode():
-                    with torch.amp.autocast("cuda", enabled=(DEVICE == "cuda"), dtype=MODEL_DTYPE):
-                        emb_s = clip_model.encode_image([single], truncate_dim=EMBED_DIM)
-                        chunks_out.append(to_numpy(emb_s))
-                        del emb_s
-
-    return np.concatenate(chunks_out, axis=0)
-
-
-def encode_images_and_attrs(pil_images: List[Image.Image]) -> List[Dict[str, Any]]:
+def extract_attrs_batch(pil_images: List[Image.Image]) -> List[Dict[str, Any]]:
     if not pil_images:
         return []
 
     subject_crops = detect_and_crop_subjects_batch(pil_images)
-
-    crop_embs = encode_clip_images_chunked(subject_crops, batch_size=CLIP_MICRO_BS)
-    full_embs = encode_clip_images_chunked(pil_images, batch_size=CLIP_MICRO_BS)
-
     vlm_crops = [prepare_vlm_crop(c) for c in subject_crops]
     vlm_tags = extract_vlm_attributes_batch(vlm_crops)
-    if DEVICE == "cuda":
-        torch.cuda.empty_cache()
 
-    outputs: List[Dict[str, Any]] = []
-    for i in range(len(pil_images)):
-        c_vec = crop_embs[i]
-        f_vec = full_embs[i]
-        c_norm = float(np.linalg.norm(c_vec)) or 1.0
-        f_norm = float(np.linalg.norm(f_vec)) or 1.0
-        # 85% fokus subjek rider+motor + 15% konteks gambar agar background tidak mendominasi
-        fused = (0.85 * (c_vec / c_norm)) + (0.15 * (f_vec / f_norm))
-        outputs.append({
-            "embedding": l2_normalize(fused),
-            "vision_tags": vlm_tags[i],
-        })
-    return outputs
+    return [{"vision_tags": tags} for tags in vlm_tags]
 
 
 def load_image_from_url(url: str, headers: Dict[str, str]) -> Optional[Image.Image]:
@@ -531,19 +478,9 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             raw = base64.b64decode(b64.split(",")[-1])
             img = Image.open(io.BytesIO(raw)).convert("RGB")
             img.thumbnail((1024, 1024))
-            res = encode_images_and_attrs([img])[0]
-            return {
-                "embedding": res["embedding"],
-                "detected_attributes": res["vision_tags"],
-            }
-
-        text = str(inp.get("text", "")).strip()
-        if not text:
-            return {"error": "Empty text query"}
-        with torch.inference_mode():
-            with torch.amp.autocast("cuda", enabled=(DEVICE == "cuda"), dtype=MODEL_DTYPE):
-                t_emb = to_numpy(clip_model.encode_text([text], truncate_dim=EMBED_DIM))[0]
-        return {"embedding": l2_normalize(t_emb)}
+            res = extract_attrs_batch([img])[0]
+            return {"detected_attributes": res["vision_tags"]}
+        return {"error": "Text embedding mode disabled on vLLM tag-only worker"}
 
     items = inp.get("items", []) or []
     headers = inp.get("headers", {}) or {}
@@ -565,20 +502,19 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
 
     valid_indices = [idx for idx, img in enumerate(loaded) if img is not None]
     valid_imgs = [loaded[idx] for idx in valid_indices if loaded[idx] is not None]
-    encoded = encode_images_and_attrs(valid_imgs) if valid_imgs else []
+    extracted = extract_attrs_batch(valid_imgs) if valid_imgs else []
 
     results = []
-    enc_pos = 0
+    ext_pos = 0
     valid_set = set(valid_indices)
     for idx, it in enumerate(items):
         item_id = str(it.get("id", idx))
         if idx in valid_set:
-            item_res = encoded[enc_pos]
-            enc_pos += 1
+            item_res = extracted[ext_pos]
+            ext_pos += 1
             results.append({
                 "id": item_id,
                 "ok": True,
-                "embedding": item_res["embedding"],
                 "vision_tags": item_res["vision_tags"],
             })
         else:
