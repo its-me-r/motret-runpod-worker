@@ -20,6 +20,7 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 import cv2
 import numpy as np
 import requests
+from requests.adapters import HTTPAdapter
 import runpod
 import torch
 from PIL import Image, ImageEnhance
@@ -36,7 +37,24 @@ if DEVICE == "cuda" and torch.cuda.get_device_capability()[0] >= 8:
 else:
     MODEL_DTYPE = torch.float16 if DEVICE == "cuda" else torch.float32
 
-print(f"[INIT] Loading YOLOv8n + jina-clip-v2 + {VLM_MODEL_ID} on {DEVICE} ({MODEL_DTYPE})...", flush=True)
+VRAM_GB = (
+    torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+    if DEVICE == "cuda"
+    else 0.0
+)
+VLM_MICRO_BS = 8 if VRAM_GB >= 21.0 else 4
+CLIP_MICRO_BS = 16 if VRAM_GB >= 21.0 else 8
+
+HTTP_SESSION = requests.Session()
+HTTP_ADAPTER = HTTPAdapter(pool_connections=32, pool_maxsize=32)
+HTTP_SESSION.mount("https://", HTTP_ADAPTER)
+HTTP_SESSION.mount("http://", HTTP_ADAPTER)
+
+print(
+    f"[INIT] Loading YOLOv8n + jina-clip-v2 + {VLM_MODEL_ID} on {DEVICE} "
+    f"({MODEL_DTYPE}, {VRAM_GB:.1f}GB VRAM, vlm_bs={VLM_MICRO_BS}, clip_bs={CLIP_MICRO_BS})...",
+    flush=True,
+)
 try:
     yolo_model = YOLO("yolov8n.pt")
     clip_model = AutoModel.from_pretrained(
@@ -49,16 +67,24 @@ try:
     vlm_processor = AutoProcessor.from_pretrained(
         VLM_MODEL_ID,
         min_pixels=196 * 28 * 28,
-        max_pixels=640 * 640,
+        max_pixels=448 * 448,
     )
     if hasattr(vlm_processor, "tokenizer") and vlm_processor.tokenizer is not None:
         vlm_processor.tokenizer.padding_side = "left"
 
-    vlm_model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-        VLM_MODEL_ID,
-        torch_dtype=MODEL_DTYPE,
-        low_cpu_mem_usage=True,
-    ).to(DEVICE)
+    try:
+        vlm_model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+            VLM_MODEL_ID,
+            torch_dtype=MODEL_DTYPE,
+            attn_implementation="sdpa",
+            low_cpu_mem_usage=True,
+        ).to(DEVICE)
+    except Exception:
+        vlm_model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+            VLM_MODEL_ID,
+            torch_dtype=MODEL_DTYPE,
+            low_cpu_mem_usage=True,
+        ).to(DEVICE)
     vlm_model.eval()
     print("[INIT] All models loaded successfully.", flush=True)
 except Exception:
@@ -94,9 +120,9 @@ VLM_PROMPT = (
     '{"warna_motor":"","warna_helm_depan":"","warna_jaket_depan":"","plat_nomor":""}\n'
     "Daftar warna baku: Hitam, Putih, Merah, Biru, Hijau, Kuning, Abu-abu / Silver, Orange, Cokelat, Ungu, Cyan / Tosca, Pink / Magenta, Emas / Gold.\n"
     "Aturan KETAT:\n"
-    "- warna_motor: lihat HANYA warna cat bodi/fairing/tangki/sayap depan motor (JANGAN hitung warna ban, velg/pelek, jok hitam, kaca spion, atau aspal). Jika 2 warna jelas terlihat tulis maksimal 2 warna dipisah koma, misal: Biru, Putih.\n"
-    "- warna_helm_depan: warna batok/cangkang helm rider terdepan (abaikan visor & wajah). Jika bermotif 2 warna tulis maksimal 2 warna, misal: Putih, Merah.\n"
-    "- warna_jaket_depan: warna jaket/baju/jersey rider terdepan (maksimal 2 warna jika kombinasi).\n"
+    "- warna_motor: lihat HANYA 1 warna PALING DOMINAN pada cat bodi/fairing/tangki/sayap depan motor (JANGAN tulis warna stiker/strip tipis, ban, velg/pelek, jok hitam, kaca spion, atau aspal).\n"
+    "- warna_helm_depan: tulis HANYA 1 warna PALING DOMINAN pada batok/cangkang helm rider terdepan (abaikan visor, wajah, & motif tipis).\n"
+    "- warna_jaket_depan: tulis HANYA 1 warna PALING DOMINAN pada badan utama jaket/baju/jersey rider terdepan (abaikan garis lengan/logo tipis).\n"
     "- plat_nomor: huruf dan angka plat depan motor bila terbaca jelas (contoh: Z 3084 JU), kosong jika tidak terlihat/buram."
 )
 
@@ -219,11 +245,9 @@ def prepare_vlm_crop(crop_img: Image.Image) -> Image.Image:
     return crop_img
 
 
-def detect_and_crop_subject(pil_img: Image.Image) -> Image.Image:
+def _build_crop_from_yolo(pil_img: Image.Image, rgb: np.ndarray, res: Any) -> Image.Image:
     """Potong crop ketat rider + motor paling depan & blur motor belakang untuk akurasi warna."""
-    rgb = np.array(pil_img)
     h, w = rgb.shape[:2]
-    res = yolo_model.predict(rgb, classes=[0, 3], conf=0.28, verbose=False)[0]
 
     motors: List[Dict[str, Any]] = []
     persons: List[Dict[str, Any]] = []
@@ -299,8 +323,31 @@ def detect_and_crop_subject(pil_img: Image.Image) -> Image.Image:
     else:
         cropped = pil_img.copy()
 
-    cropped.thumbnail((560, 560))
+    cropped.thumbnail((480, 480))
     return cropped
+
+
+def detect_and_crop_subjects_batch(pil_images: List[Image.Image]) -> List[Image.Image]:
+    if not pil_images:
+        return []
+    rgb_list = [np.array(img) for img in pil_images]
+    try:
+        yolo_results = yolo_model.predict(
+            rgb_list,
+            classes=[0, 3],
+            conf=0.28,
+            batch=min(len(rgb_list), 24),
+            verbose=False,
+        )
+    except Exception:
+        yolo_results = [
+            yolo_model.predict(rgb, classes=[0, 3], conf=0.28, verbose=False)[0]
+            for rgb in rgb_list
+        ]
+    return [
+        _build_crop_from_yolo(pil_img, rgb, res)
+        for pil_img, rgb, res in zip(pil_images, rgb_list, yolo_results)
+    ]
 
 
 def parse_vlm_json(text: str) -> Dict[str, str]:
@@ -320,9 +367,9 @@ def parse_vlm_json(text: str) -> Dict[str, str]:
             return default_attrs
         return {
             "tipe_motor": "",
-            "warna_motor": normalize_colors(data.get("warna_motor", ""), 2),
-            "warna_helm_depan": normalize_colors(data.get("warna_helm_depan", ""), 2),
-            "warna_jaket_depan": normalize_colors(data.get("warna_jaket_depan", ""), 2),
+            "warna_motor": normalize_colors(data.get("warna_motor", ""), 1),
+            "warna_helm_depan": normalize_colors(data.get("warna_helm_depan", ""), 1),
+            "warna_jaket_depan": normalize_colors(data.get("warna_jaket_depan", ""), 1),
             "plat_nomor": normalize_plate(data.get("plat_nomor", "")),
         }
     except Exception:
@@ -358,7 +405,7 @@ def _run_vlm_chunk(crops: List[Image.Image]) -> List[Dict[str, str]]:
     with torch.inference_mode():
         generated_ids = vlm_model.generate(
             **inputs,
-            max_new_tokens=150,
+            max_new_tokens=80,
             do_sample=False,
         )
 
@@ -378,8 +425,7 @@ def extract_vlm_attributes_batch(crops: List[Image.Image]) -> List[Dict[str, str
         return []
 
     results: List[Dict[str, str]] = []
-    # Micro-batch 4 menjaga pemakaian VRAM GPU 16GB selalu aman (~10-11GB puncak)
-    micro_bs = 4
+    micro_bs = VLM_MICRO_BS
     for start in range(0, len(crops), micro_bs):
         chunk = crops[start:start + micro_bs]
         try:
@@ -402,8 +448,8 @@ def extract_vlm_attributes_batch(crops: List[Image.Image]) -> List[Dict[str, str
     return results
 
 
-def encode_clip_images_chunked(images: List[Image.Image], batch_size: int = 4) -> np.ndarray:
-    """Encode gambar ke vektor CLIP dalam micro-batch kecil agar tidak OOM di GPU 16-20GB."""
+def encode_clip_images_chunked(images: List[Image.Image], batch_size: int = CLIP_MICRO_BS) -> np.ndarray:
+    """Encode gambar ke vektor CLIP dengan batch adaptif VRAM."""
     if not images:
         return np.zeros((0, EMBED_DIM), dtype=np.float32)
 
@@ -426,8 +472,6 @@ def encode_clip_images_chunked(images: List[Image.Image], batch_size: int = 4) -
                         emb_s = clip_model.encode_image([single], truncate_dim=EMBED_DIM)
                         chunks_out.append(to_numpy(emb_s))
                         del emb_s
-        if DEVICE == "cuda":
-            torch.cuda.empty_cache()
 
     return np.concatenate(chunks_out, axis=0)
 
@@ -436,10 +480,10 @@ def encode_images_and_attrs(pil_images: List[Image.Image]) -> List[Dict[str, Any
     if not pil_images:
         return []
 
-    subject_crops = [detect_and_crop_subject(img) for img in pil_images]
+    subject_crops = detect_and_crop_subjects_batch(pil_images)
 
-    crop_embs = encode_clip_images_chunked(subject_crops, batch_size=4)
-    full_embs = encode_clip_images_chunked(pil_images, batch_size=4)
+    crop_embs = encode_clip_images_chunked(subject_crops, batch_size=CLIP_MICRO_BS)
+    full_embs = encode_clip_images_chunked(pil_images, batch_size=CLIP_MICRO_BS)
 
     vlm_crops = [prepare_vlm_crop(c) for c in subject_crops]
     vlm_tags = extract_vlm_attributes_batch(vlm_crops)
@@ -465,7 +509,7 @@ def load_image_from_url(url: str, headers: Dict[str, str]) -> Optional[Image.Ima
     if not url:
         return None
     try:
-        r = requests.get(url, headers=headers, timeout=20)
+        r = HTTP_SESSION.get(url, headers=headers, timeout=20)
         r.raise_for_status()
         img = Image.open(io.BytesIO(r.content)).convert("RGB")
         img.thumbnail((1024, 1024))
@@ -516,7 +560,7 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
                 return None
         return load_image_from_url(str(it.get("url", "")), headers)
 
-    with ThreadPoolExecutor(max_workers=12) as pool:
+    with ThreadPoolExecutor(max_workers=24) as pool:
         loaded = list(pool.map(load_item, items))
 
     valid_indices = [idx for idx, img in enumerate(loaded) if img is not None]
